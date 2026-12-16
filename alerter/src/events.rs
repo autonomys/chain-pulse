@@ -226,3 +226,45 @@ fn filter_known_account_transfers<T: TransferEvent>(
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shared::subspace::{BlocksExt, Subspace};
+    use tokio::sync::broadcast::error::RecvError;
+    use tokio::sync::{broadcast, mpsc};
+
+    /// Block 3850535 has a single `Sudo::Sudid` event, from a call that did not upgrade the runtime.
+    #[tokio::test]
+    async fn test_watch_events_alerts_on_sudo_event() {
+        let block = Subspace::new_from_url("wss://rpc.mainnet.autonomys.xyz/ws")
+            .await
+            .unwrap()
+            .block_provider()
+            .block_ext_at_number(3_850_535)
+            .await
+            .unwrap();
+
+        let (block_sink, block_stream) = broadcast::channel(1);
+        block_sink
+            .send(BlocksExt {
+                blocks: vec![block],
+                maybe_reorg_data: None,
+            })
+            .unwrap();
+        drop(block_sink);
+
+        let (alert_sink, mut alert_stream) = mpsc::unbounded_channel();
+        let result = watch_events(block_stream, alert_sink, vec![], vec![], 18).await;
+        assert!(
+            matches!(result, Err(Error::BroadRecvErr(RecvError::Closed))),
+            "should process the block and stop only when the stream closes, got {result:?}"
+        );
+
+        let alerts = std::iter::from_fn(|| alert_stream.try_recv().ok()).collect::<Vec<_>>();
+        assert!(
+            matches!(alerts.as_slice(), [Alert::Event(Event::Sudo)]),
+            "should send exactly one Sudo alert, got {alerts:?}"
+        );
+    }
+}
