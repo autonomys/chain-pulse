@@ -256,7 +256,7 @@ impl BlockExt {
 
     /// Returns block events
     pub async fn events(&self) -> Result<Events<SubstrateConfig>, Error> {
-        let metadata = self.metadata.at(self.hash).await?;
+        let metadata = self.metadata.at(self.parent_hash).await?;
         let event_data = self
             .client
             .backend()
@@ -271,7 +271,7 @@ impl BlockExt {
         let event_count = self
             .read_storage::<_, u32>("System", "EventCount", ())
             .await?;
-        let metadata = self.metadata.at(self.hash).await?;
+        let metadata = self.metadata.at(self.parent_hash).await?;
         let max_segment = event_count / segment_size;
         let mut total_events = vec![];
         let backend = self.client.backend();
@@ -358,6 +358,9 @@ async fn fetch_stable_metadata(
 
 /// Metadata per runtime version: upgrades insert event variants and shift the indices of
 /// later ones, so a block's events only decode correctly with the metadata it ran.
+///
+/// A block runs the runtime in its parent's state, so look it up by parent hash. The state at
+/// the block's own hash already holds the new runtime if the block applied an upgrade.
 #[derive(Debug, Clone)]
 struct MetadataCache {
     rpc: Arc<SubspaceRpcClient>,
@@ -818,6 +821,8 @@ mod tests {
     use std::str::FromStr;
 
     const RPC_URL: &str = "wss://rpc.mainnet.autonomys.xyz/ws";
+    const CHRONOS_RPC_URL: &str = "wss://rpc.chronos.autonomys.xyz/ws";
+    const CHRONOS_AUTO_EVM_RPC_URL: &str = "wss://auto-evm.chronos.autonomys.xyz/ws";
 
     /// Block 6721910 ran spec 9, where `Balances::Burned` is variant 11; head metadata
     /// (spec 11) has it at 12 and derails every event after it in this block.
@@ -851,6 +856,54 @@ mod tests {
                 .any(|e| e.pallet_name() == "Domains"
                     && e.variant_name() == "DomainEpochCompleted"),
             "should find DomainEpochCompleted event"
+        );
+    }
+
+    /// Block 4771863 upgraded Chronos from spec 11 to 12, which added a field to
+    /// `System::CodeUpdated`. The block emits that event in the spec 11 layout.
+    #[tokio::test]
+    async fn test_events_decode_at_runtime_upgrade_block() {
+        let events = Subspace::new_from_url(CHRONOS_RPC_URL)
+            .await
+            .unwrap()
+            .block_provider()
+            .block_ext_at_number(4_771_863)
+            .await
+            .unwrap()
+            .events()
+            .await
+            .unwrap();
+
+        let decoded = events.iter().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(decoded.len(), 68);
+        assert!(
+            decoded
+                .iter()
+                .any(|e| e.pallet_name() == "System" && e.variant_name() == "CodeUpdated"),
+            "should find CodeUpdated event"
+        );
+    }
+
+    /// Block 2328470 upgraded Chronos Auto EVM from spec 4 to 5.
+    #[tokio::test]
+    async fn test_events_from_segments_decode_at_runtime_upgrade_block() {
+        let decoded = Subspace::new_from_url(CHRONOS_AUTO_EVM_RPC_URL)
+            .await
+            .unwrap()
+            .block_provider()
+            .block_ext_at_number(2_328_470)
+            .await
+            .unwrap()
+            .events_from_segments()
+            .await
+            .unwrap();
+
+        assert_eq!(decoded.len(), 4);
+        assert!(
+            decoded
+                .iter()
+                .any(|e| e.pallet_name() == "System" && e.variant_name() == "CodeUpdated"),
+            "should find CodeUpdated event"
         );
     }
 }
