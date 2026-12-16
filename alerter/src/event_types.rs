@@ -2,10 +2,8 @@
 
 use scale_decode_derive::DecodeAsType;
 use shared::subspace::{AccountId, Balance, BlockHash, BlockNumber};
-use sp_runtime::DispatchResult;
 use std::fmt;
 use subxt_core::events::StaticEvent;
-use subxt_core::utils::Static;
 
 /// Overarching event type
 #[derive(Debug)]
@@ -197,10 +195,7 @@ impl StaticEvent for BalanceDeposit {
 }
 
 #[derive(Debug, Clone, DecodeAsType)]
-pub(crate) struct Sudo {
-    /// The result of the call made by the sudo user.
-    pub(crate) _sudo_result: Static<DispatchResult>,
-}
+pub(crate) struct Sudo {}
 
 impl From<Sudo> for Event {
     fn from(_: Sudo) -> Self {
