@@ -194,6 +194,7 @@ impl StaticEvent for BalanceDeposit {
     const EVENT: &'static str = "Deposit";
 }
 
+// Keep the braces: a unit struct fails to decode when the runtime event has fields.
 #[derive(Debug, Clone, DecodeAsType)]
 pub(crate) struct Sudo {}
 
@@ -208,6 +209,7 @@ impl StaticEvent for Sudo {
     const EVENT: &'static str = "Sudid";
 }
 
+// Keep the braces: a unit struct fails to decode when the runtime event has fields.
 #[derive(Debug, Clone, DecodeAsType)]
 pub(crate) struct CodeUpdated {}
 
