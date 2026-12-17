@@ -1,4 +1,6 @@
+use crate::rpc_retry::RetryLimitReached;
 use crate::subspace::BlockNumber;
+use subxt::error::RpcError;
 use subxt::utils::H256;
 
 /// Overarching Error type for Alerter.
@@ -26,6 +28,21 @@ pub enum Error {
     Scale(#[from] sp_runtime::codec::Error),
     #[error("Config error: {0}")]
     Config(String),
+}
+
+impl Error {
+    /// Whether an RPC call was retried until its limit, so the RPC should be considered down.
+    pub fn is_rpc_retry_limit_reached(&self) -> bool {
+        let rpc_error = match self {
+            Self::Rpc(err) => err,
+            Self::Subxt(err) => match err.as_ref() {
+                subxt::Error::Rpc(RpcError::ClientError(err)) => err,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        matches!(rpc_error, subxt_rpcs::Error::Client(err) if err.is::<RetryLimitReached>())
+    }
 }
 
 impl From<subxt::Error> for Error {

@@ -76,6 +76,7 @@ async fn index_staking_for_block(
             .await
         {
             Ok(op) => op,
+            Err(err) if err.is_rpc_retry_limit_reached() => return Err(err.into()),
             Err(err) => {
                 tracing::warn!(operator_id = e.operator_id, %err, "failed to read Operators storage");
                 continue;
@@ -90,6 +91,7 @@ async fn index_staking_for_block(
             .await
         {
             Ok(owner) => owner,
+            Err(err) if err.is_rpc_retry_limit_reached() => return Err(err.into()),
             Err(err) => {
                 tracing::warn!(operator_id = e.operator_id, %err, "failed to read OperatorIdOwner storage");
                 continue;
@@ -204,6 +206,7 @@ async fn index_staking_for_block(
                     storage_fee_refund: 0,
                 }
             }
+            Err(err) if err.is_rpc_retry_limit_reached() => return Err(err.into()),
             Err(err) => {
                 tracing::warn!(operator_id = e.operator_id, %address, %err, "failed to read Withdrawals storage");
                 NominatorWithdrawal {
@@ -239,7 +242,7 @@ async fn index_staking_for_block(
     for event in events.find::<NominatedStakedUnlocked>() {
         let e = event?;
         let address = sp_core::crypto::AccountId32::new(e.nominator_id.0).to_string();
-        let has_deposit = block_ext
+        let has_deposit = match block_ext
             .has_storage(
                 "Domains",
                 "Deposits",
@@ -249,7 +252,11 @@ async fn index_staking_for_block(
                 ),
             )
             .await
-            .unwrap_or(true);
+        {
+            Ok(has_deposit) => has_deposit,
+            Err(err) if err.is_rpc_retry_limit_reached() => return Err(err.into()),
+            Err(_) => true,
+        };
         let status = if has_deposit { "active" } else { "withdrawn" };
         db.upsert_nominator(e.operator_id, &address, status, block_number)
             .await?;
@@ -303,6 +310,7 @@ async fn index_epoch_share_prices(
                 tracing::debug!(%operator_id, block_height, epoch_index, "no share price for this epoch (expected for newly registered operators)");
                 continue;
             }
+            Err(err) if err.is_rpc_retry_limit_reached() => return Err(err.into()),
             Err(err) => {
                 tracing::warn!(%operator_id, block_height, epoch_index, %err, "failed to read OperatorEpochSharePrice");
                 continue;
@@ -315,6 +323,7 @@ async fn index_epoch_share_prices(
             .await
         {
             Ok(op) => op,
+            Err(err) if err.is_rpc_retry_limit_reached() => return Err(err.into()),
             Err(err) => {
                 tracing::warn!(%operator_id, %err, "failed to read Operators storage for share price update");
                 continue;

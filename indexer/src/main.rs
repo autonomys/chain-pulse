@@ -29,6 +29,11 @@ use tokio::task::JoinSet;
 use tracing::{Instrument, info, info_span};
 use tracing_subscriber::EnvFilter;
 
+/// How long an RPC call is retried before the indexer exits and leaves recovery to the container
+/// restart. The API keeps serving indexed data in the meantime, but is down between restarts, so
+/// this is longer than the longest RPC outage seen in production (21 minutes).
+const RPC_RETRY_LIMIT: Duration = Duration::from_secs(30 * 60);
+
 /// Cli config for indexer.
 #[derive(Debug, Parser)]
 pub(crate) struct Cli {
@@ -140,7 +145,7 @@ async fn start_tasks(
         ChainId::Domain(DomainId(0)) => info_span!("auto-evm"),
         _ => return Err(Error::Config(format!("Unknown Chain: {chain:?}"))),
     };
-    let subspace = Subspace::new_from_url(rpc).await?;
+    let subspace = Subspace::new_from_url_with_rpc_retry(rpc, RPC_RETRY_LIMIT).await?;
     let network_details = subspace.network_details().await?;
     set_default_ss58_version(network_details.ss58_format);
     let metadata_task = subspace.stable_metadata_update_task();

@@ -1,5 +1,6 @@
 //! Module that follows the chain and broadcast blocks data.
 use crate::error::Error;
+use crate::rpc_retry::RetryingRpcClient;
 use crate::types::{EventSegmentSize, system_event_segment_key, system_events_key};
 use futures_util::stream::Fuse;
 use futures_util::{StreamExt, TryStreamExt, stream};
@@ -19,6 +20,7 @@ use subxt::storage::StaticStorageKey;
 use subxt::{OnlineClient, SubstrateConfig};
 use subxt_core::Config;
 use subxt_core::storage::address::StorageKey;
+use subxt_rpcs::client::{ReconnectingRpcClient, RpcClientT};
 use subxt_rpcs::{LegacyRpcMethods, RpcClient};
 use tokio::sync::RwLock;
 use tokio::sync::broadcast::{Receiver, Sender, channel};
@@ -325,6 +327,7 @@ pub struct Subspace {
     rpc: Arc<SubspaceRpcClient>,
     client: Arc<SubspaceClient>,
     metadata: MetadataCache,
+    rpc_retry_limit: Option<Duration>,
     sink: BlocksSink,
     stream: BlocksStream,
 }
@@ -397,18 +400,36 @@ impl MetadataCache {
 
 impl Subspace {
     pub async fn new_from_url(url: &str) -> Result<Self, Error> {
-        tokio::time::timeout(STARTUP_CONNECT_TIMEOUT, Self::connect(url))
+        tokio::time::timeout(STARTUP_CONNECT_TIMEOUT, Self::connect(url, None))
             .await
             .map_err(|_| Error::ConnectTimeout)?
     }
 
-    async fn connect(url: &str) -> Result<Self, Error> {
-        let rpc_client = RpcClient::new(
-            subxt_rpcs::client::ReconnectingRpcClient::builder()
-                .build(url)
-                .await
-                .map_err(|err| Error::Rpc(subxt_rpcs::Error::Client(Box::new(err))))?,
-        );
+    /// Like [`Self::new_from_url`], but a dropped connection or a request timeout is retried.
+    /// A call that has not succeeded within `limit` fails with an error for which
+    /// [`Error::is_rpc_retry_limit_reached`] is true.
+    pub async fn new_from_url_with_rpc_retry(url: &str, limit: Duration) -> Result<Self, Error> {
+        tokio::time::timeout(STARTUP_CONNECT_TIMEOUT, Self::connect(url, Some(limit)))
+            .await
+            .map_err(|_| Error::ConnectTimeout)?
+    }
+
+    async fn connect(url: &str, rpc_retry_limit: Option<Duration>) -> Result<Self, Error> {
+        let client = ReconnectingRpcClient::builder()
+            .build(url)
+            .await
+            .map_err(|err| Error::Rpc(subxt_rpcs::Error::Client(Box::new(err))))?;
+        Self::from_rpc_client(client, rpc_retry_limit).await
+    }
+
+    pub(crate) async fn from_rpc_client(
+        client: impl RpcClientT,
+        rpc_retry_limit: Option<Duration>,
+    ) -> Result<Self, Error> {
+        let rpc_client = match rpc_retry_limit {
+            Some(limit) => RpcClient::new(RetryingRpcClient::new(client, limit)),
+            None => RpcClient::new(client),
+        };
         let rpc = Arc::new(LegacyRpcMethods::<SubstrateConfig>::new(rpc_client.clone()));
         let client = Arc::new(SubspaceClient::from_rpc_client(rpc_client).await?);
         // Override subxt's default (unstable) metadata with stable V14.
@@ -418,6 +439,7 @@ impl Subspace {
             metadata: MetadataCache::new(rpc.clone()),
             rpc,
             client,
+            rpc_retry_limit,
             sink,
             stream,
         })
@@ -433,9 +455,19 @@ impl Subspace {
     ) -> impl std::future::Future<Output = Result<(), Error>> + 'static {
         let rpc = self.rpc.clone();
         let client = self.client.clone();
+        let retry_disconnects = self.rpc_retry_limit.is_some();
         async move {
             let mut updates = client.updater().runtime_updates().await?;
             while let Some(update) = updates.next().await {
+                // After an upgrade, `next` waits on a subscription until the new runtime is
+                // finalized, which takes hours. Once reconnected, it starts that wait again.
+                if let Err(err) = &update
+                    && retry_disconnects
+                    && err.is_disconnected_will_reconnect()
+                {
+                    warn!("Runtime update subscription disconnected, resuming: {err}");
+                    continue;
+                }
                 update?;
                 client.set_metadata(fetch_stable_metadata(&rpc, None).await?);
             }
@@ -511,6 +543,10 @@ impl Subspace {
             };
             // if disconnected or subscription ended, reinitiate for reconnection
             match &res {
+                Err(err) if err.is_rpc_retry_limit_reached() => {
+                    error!("RPC is down, giving up: {err}");
+                    return res;
+                }
                 Err(Error::Subxt(_)) | Err(Error::Rpc(_)) => {
                     warn!("RPC connection disconnected, reinitiating: {res:?}");
                     continue;
