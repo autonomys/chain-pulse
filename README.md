@@ -50,7 +50,7 @@ The `shared/subspace.rs` module (`Subspace::listen_for_all_blocks`) manages bloc
    a. Add its header to the cache.
    b. Check if it is the **canonical block** at that height by querying the node RPC (`is_canonical_block`). Fork blocks are logged and skipped.
    c. Compute the **tree route** from the previous best block to the new best block using `sp_blockchain::tree_route`, which walks the cached headers to find enacted (new best path) and retracted (old best path) blocks relative to a common ancestor.
-   d. If headers are missing from the cache during tree route computation, fetch them from RPC and retry (`recursive_tree_route`).
+   d. If headers are missing from the cache during tree route computation, fetch them from RPC and retry (`tree_route`).
 3. **Broadcast** the enacted blocks as `BlocksExt` via a `tokio::broadcast` channel. If blocks were retracted, include `ReorgData` (enacted blocks, retracted blocks, common ancestor).
 4. After broadcasting, **prune** cached headers older than 100 blocks behind the current best.
 
@@ -62,7 +62,9 @@ The `stall_and_reorg` alerter listens on the broadcast stream and:
 
 ### RPC reconnection
 
-If the block subscription closes due to an RPC error, the listener automatically re-subscribes and reloads the header cache from the new connection.
+If the block subscription closes due to an RPC error, the listener automatically re-subscribes and continues from the last block it broadcast. Blocks imported in the meantime go out as one update, including any reorg.
+
+If more than `MAX_CATCH_UP_BLOCKS` (600, about an hour) were missed, or the node no longer has them, the listener logs an error and continues from the current best block without them. Blocks imported while the process itself is down are not broadcast either.
 
 For details of the fork choice algorithm, see [the subspace protocol specification](https://subspace.github.io/protocol-specs/docs/decex/workflow#fork-choice-rule).
 

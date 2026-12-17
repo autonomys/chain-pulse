@@ -20,3 +20,6 @@ subxt-core.workspace = true
 subxt-rpcs.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["full"] }
+
+[dev-dependencies]
+subxt-rpcs = { workspace = true, features = ["mock-rpc-client"] }

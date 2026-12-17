@@ -308,6 +308,10 @@ pub struct BlocksExt {
 /// Maximum number of headers to load in the cache.
 const CACHE_HEADER_DEPTH: u32 = 100;
 
+/// Maximum number of missed blocks to broadcast after resubscribing, about an hour of blocks.
+/// They go out as one update, which consumers have to finish before later ones overflow the stream.
+const MAX_CATCH_UP_BLOCKS: u32 = 600;
+
 /// Bound on the initial RPC connect inside `Subspace::new_from_url`. Prevents
 /// the binary from zombieing at startup if the upstream substrate RPC is
 /// unreachable: subxt's `ReconnectingRpcClient` retries the *initial* connect
@@ -497,18 +501,13 @@ impl Subspace {
     pub async fn listen_for_all_blocks(&self) -> Result<(), Error> {
         let blocks_client = self.client.blocks();
         let mut header_metadata = HeadersMetadataCache::default();
+        // Kept when resubscribing, so that the next update also covers the blocks missed meanwhile.
+        let mut best_block = None;
         loop {
-            let mut sub = blocks_client.subscribe_all().await?.fuse();
-            let current_best_block = self
-                .load_header_metadata_cache(&mut sub, &mut header_metadata)
+            let sub = blocks_client.subscribe_all().await?.fuse();
+            let res = self
+                .listen_for_blocks(&mut header_metadata, &mut best_block, sub)
                 .await;
-            let res = match current_best_block {
-                Ok(mut current_best_block) => {
-                    self.listen_for_blocks(&mut header_metadata, &mut current_best_block, sub)
-                        .await
-                }
-                Err(err) => Err(err),
-            };
             // if disconnected or subscription ended, reinitiate for reconnection
             match &res {
                 Err(Error::Subxt(_)) | Err(Error::Rpc(_)) => {
@@ -537,9 +536,16 @@ impl Subspace {
     async fn listen_for_blocks(
         &self,
         header_metadata: &mut HeadersMetadataCache,
-        current_best_block: &mut HashAndNumber,
+        best_block: &mut Option<HashAndNumber>,
         mut sub: SubxtBlockStream,
     ) -> Result<(), Error> {
+        let current_best_block = match best_block {
+            Some(best_block) => best_block,
+            None => best_block.insert(
+                self.load_header_metadata_cache(&mut sub, header_metadata)
+                    .await?,
+            ),
+        };
         loop {
             let block = sub.next().await.ok_or(Error::SubscriptionClosed)??;
             let block_hash = block.hash();
@@ -566,9 +572,22 @@ impl Subspace {
             // it is possible that when alerter started,
             // it would not sync the fork blocks due to api limitation
             // so for all missed blocks, we fetch and retry until successful
-            let tree_route = self
-                .recursive_tree_route(header_metadata, current_best_block.hash, block_hash)
-                .await?;
+            let new_best_block = HashAndNumber {
+                number: block_number,
+                hash: block_hash,
+            };
+            let Some(tree_route) = self
+                .tree_route(header_metadata, current_best_block, &new_best_block)
+                .await?
+            else {
+                error!(
+                    "Cannot catch up from {}[{}], continuing from {block_number}[{block_hash}] \
+                    without the blocks in between",
+                    current_best_block.number, current_best_block.hash
+                );
+                *current_best_block = new_best_block;
+                continue;
+            };
             let mut enacted = tree_route.enacted().to_vec();
             let retracted = tree_route.retracted().to_vec();
             if enacted.is_empty() && retracted.is_empty() {
@@ -716,26 +735,27 @@ impl Subspace {
         })
     }
 
-    async fn recursive_tree_route(
+    /// Returns `None` if `to` is more than `MAX_CATCH_UP_BLOCKS` ahead, or if the node does not have
+    /// all the blocks in between, for example because it was resynced from a later one.
+    async fn tree_route(
         &self,
         header_metadata: &mut HeadersMetadataCache,
-        from: BlockHash,
-        to: BlockHash,
-    ) -> Result<TreeRoute<Block>, Error> {
-        match sp_blockchain::tree_route(header_metadata, from, to) {
-            Ok(tree_route) => Ok(tree_route),
-            Err(err) => match err {
-                Error::MissingBlockHashFromCache(hash) => {
-                    let header = self
-                        .rpc
-                        .chain_get_header(Some(hash))
-                        .await?
-                        .ok_or(Error::MissingBlockHeaderForHash(hash))?;
+        from: &HashAndNumber,
+        to: &HashAndNumber,
+    ) -> Result<Option<TreeRoute<Block>>, Error> {
+        if to.number.saturating_sub(from.number) > MAX_CATCH_UP_BLOCKS {
+            return Ok(None);
+        }
+        loop {
+            match sp_blockchain::tree_route(header_metadata, from.hash, to.hash) {
+                Err(Error::MissingBlockHashFromCache(hash)) => {
+                    let Some(header) = self.rpc.chain_get_header(Some(hash)).await? else {
+                        return Ok(None);
+                    };
                     header_metadata.add_header(header);
-                    Box::pin(self.recursive_tree_route(header_metadata, from, to)).await
                 }
-                _ => Err(err),
-            },
+                result => return result.map(Some),
+            }
         }
     }
 }
@@ -818,7 +838,13 @@ impl sp_blockchain::HeaderMetadata<Block> for HeadersMetadataCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sp_runtime::traits::Hash;
+    use std::ops::RangeInclusive;
     use std::str::FromStr;
+    use std::sync::Mutex;
+    use subxt_rpcs::client::mock_rpc_client::Json;
+    use subxt_rpcs::client::{MockRpcClient, RawValue};
+    use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
     const RPC_URL: &str = "wss://rpc.mainnet.autonomys.xyz/ws";
     const CHRONOS_RPC_URL: &str = "wss://rpc.chronos.autonomys.xyz/ws";
@@ -905,5 +931,230 @@ mod tests {
                 .any(|e| e.pallet_name() == "System" && e.variant_name() == "CodeUpdated"),
             "should find CodeUpdated event"
         );
+    }
+
+    type RpcHeader = <SubstrateConfig as Config>::Header;
+
+    /// Serves a made-up chain. Like a real node, it starts a block subscription with the current
+    /// best block, so blocks imported while nobody is subscribed are never announced.
+    #[derive(Clone, Default)]
+    struct FakeNode(Arc<Mutex<FakeNodeState>>);
+
+    #[derive(Default)]
+    struct FakeNodeState {
+        headers: HashMap<BlockHash, RpcHeader>,
+        best_chain: BTreeMap<BlockNumber, BlockHash>,
+        subscriber: Option<UnboundedSender<Result<Json<RpcHeader>, subxt_rpcs::Error>>>,
+    }
+
+    impl FakeNode {
+        fn with_best_block(number: BlockNumber) -> Self {
+            let node = Self::default();
+            node.import_unannounced(0..=number);
+            node
+        }
+
+        /// Makes new blocks at `numbers` the end of the best chain, replacing any at or above.
+        fn import_unannounced(&self, numbers: RangeInclusive<BlockNumber>) -> Vec<BlockHash> {
+            let mut node = self.0.lock().unwrap();
+            node.best_chain.split_off(numbers.start());
+            numbers
+                .map(|number| {
+                    let parent = node.best_chain.last_key_value();
+                    let header = SubstrateHeader {
+                        parent_hash: parent.map(|(_, hash)| *hash).unwrap_or_default(),
+                        number,
+                        state_root: BlockHash::from_low_u64_be(node.headers.len() as u64),
+                        extrinsics_root: BlockHash::zero(),
+                        digest: Default::default(),
+                    };
+                    let hash = BlakeTwo256::hash_of(&header);
+                    node.headers.insert(hash, header);
+                    node.best_chain.insert(number, hash);
+                    hash
+                })
+                .collect()
+        }
+
+        fn announce(&self, number: BlockNumber, hash: BlockHash) {
+            let mut node = self.0.lock().unwrap();
+            node.best_chain.insert(number, hash);
+            let header = node.headers[&hash].clone();
+            let subscriber = node.subscriber.as_ref().expect("should be subscribed");
+            subscriber.send(Ok(Json(header))).unwrap();
+        }
+
+        fn import(&self, number: BlockNumber) -> BlockHash {
+            let hash = self.import_unannounced(number..=number)[0];
+            self.announce(number, hash);
+            hash
+        }
+
+        fn disconnect(&self) {
+            let subscriber = self.0.lock().unwrap().subscriber.take();
+            let error = subxt_rpcs::Error::DisconnectedWillReconnect("connection reset".into());
+            subscriber
+                .expect("should be subscribed")
+                .send(Err(error))
+                .unwrap();
+        }
+
+        async fn subscribed(&self) {
+            while self.0.lock().unwrap().subscriber.is_none() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        fn rpc_client(&self) -> RpcClient {
+            let param = |params: Option<Box<RawValue>>| {
+                let params = params.expect("should have a parameter");
+                params.get().trim_matches(['[', ']', '"']).to_string()
+            };
+            let (hashes, headers, heads) = (self.clone(), self.clone(), self.clone());
+            MockRpcClient::builder()
+                .method_handler("chain_getBlockHash", move |params| {
+                    let number = param(params).parse().unwrap();
+                    let hash = hashes.0.lock().unwrap().best_chain.get(&number).copied();
+                    async move { Json(hash) }
+                })
+                .method_handler("chain_getHeader", move |params| {
+                    let hash = BlockHash::from_str(&param(params)).unwrap();
+                    let header = headers.0.lock().unwrap().headers.get(&hash).cloned();
+                    async move { Json(header) }
+                })
+                .subscription_handler("chain_subscribeAllHeads", move |_, _| {
+                    let (sender, receiver) = unbounded_channel();
+                    let mut node = heads.0.lock().unwrap();
+                    let (_, best) = node.best_chain.last_key_value().unwrap();
+                    sender.send(Ok(Json(node.headers[best].clone()))).unwrap();
+                    node.subscriber = Some(sender);
+                    async move { receiver }
+                })
+                .build()
+                .into()
+        }
+
+        /// Starts following this node, and returns once it waits for new blocks.
+        async fn follow(&self) -> BlocksStream {
+            let mainnet = Subspace::new_from_url(RPC_URL).await.unwrap();
+            let rpc_client = self.rpc_client();
+            let rpc = Arc::new(LegacyRpcMethods::new(rpc_client.clone()));
+            let client = SubspaceClient::from_rpc_client_with(
+                mainnet.client.genesis_hash(),
+                mainnet.client.runtime_version(),
+                mainnet.client.metadata(),
+                rpc_client,
+            );
+            let subspace = Subspace {
+                client: Arc::new(client.unwrap()),
+                metadata: MetadataCache::new(rpc.clone()),
+                rpc,
+                ..mainnet
+            };
+            let stream = subspace.blocks_stream();
+            tokio::spawn(async move { subspace.listen_for_all_blocks().await });
+            self.subscribed().await;
+            stream
+        }
+    }
+
+    async fn next_update(stream: &mut BlocksStream) -> BlocksExt {
+        tokio::time::timeout(Duration::from_secs(5), stream.recv())
+            .await
+            .expect("should broadcast an update")
+            .unwrap()
+    }
+
+    fn block_hashes(update: &BlocksExt) -> Vec<BlockHash> {
+        update.blocks.iter().map(|block| block.hash).collect()
+    }
+
+    #[tokio::test]
+    async fn test_blocks_imported_while_disconnected_are_broadcast() {
+        let node = FakeNode::with_best_block(10);
+        let mut stream = node.follow().await;
+        let before = node.import(11);
+        assert_eq!(block_hashes(&next_update(&mut stream).await), [before]);
+
+        let missed = node.import_unannounced(12..=14);
+        node.disconnect();
+        node.subscribed().await;
+        let after = node.import(15);
+
+        assert_eq!(block_hashes(&next_update(&mut stream).await), missed);
+        assert_eq!(block_hashes(&next_update(&mut stream).await), [after]);
+    }
+
+    #[tokio::test]
+    async fn test_reorg_while_disconnected_is_reported() {
+        let node = FakeNode::with_best_block(10);
+        let mut stream = node.follow().await;
+        let retracted = [node.import(11), node.import(12)];
+        for hash in retracted {
+            assert_eq!(block_hashes(&next_update(&mut stream).await), [hash]);
+        }
+
+        let enacted = node.import_unannounced(11..=13);
+        node.disconnect();
+
+        let update = next_update(&mut stream).await;
+        assert_eq!(block_hashes(&update), enacted);
+        let reorg = update.maybe_reorg_data.expect("should report the reorg");
+        assert_eq!(reorg.common_block.number, 10);
+        assert_eq!(
+            reorg.retracted.iter().map(|b| b.hash).collect::<Vec<_>>(),
+            retracted
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reconnecting_to_a_node_that_is_behind_repeats_nothing() {
+        let node = FakeNode::with_best_block(10);
+        let mut stream = node.follow().await;
+        for number in 11..=13 {
+            let hash = node.import(number);
+            assert_eq!(block_hashes(&next_update(&mut stream).await), [hash]);
+        }
+
+        let ahead = node.0.lock().unwrap().best_chain.split_off(&12);
+        node.disconnect();
+        node.subscribed().await;
+        for (number, hash) in ahead {
+            node.announce(number, hash);
+        }
+        let new = node.import(14);
+
+        assert_eq!(block_hashes(&next_update(&mut stream).await), [new]);
+    }
+
+    #[tokio::test]
+    async fn test_catch_up_is_limited() {
+        let node = FakeNode::with_best_block(10);
+        let mut stream = node.follow().await;
+
+        let missed = node.import_unannounced(11..=10 + MAX_CATCH_UP_BLOCKS);
+        node.disconnect();
+        assert_eq!(block_hashes(&next_update(&mut stream).await), missed);
+
+        let best = 10 + MAX_CATCH_UP_BLOCKS;
+        node.import_unannounced(best + 1..=best + MAX_CATCH_UP_BLOCKS + 1);
+        node.disconnect();
+        node.subscribed().await;
+        let after = node.import(best + MAX_CATCH_UP_BLOCKS + 2);
+        assert_eq!(block_hashes(&next_update(&mut stream).await), [after]);
+    }
+
+    #[tokio::test]
+    async fn test_listener_continues_if_the_node_lost_the_missed_blocks() {
+        let node = FakeNode::with_best_block(10);
+        let mut stream = node.follow().await;
+
+        let missed = node.import_unannounced(11..=20);
+        node.0.lock().unwrap().headers.remove(&missed[0]);
+        node.disconnect();
+        node.subscribed().await;
+        let after = node.import(21);
+
+        assert_eq!(block_hashes(&next_update(&mut stream).await), [after]);
     }
 }
