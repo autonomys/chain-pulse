@@ -1,6 +1,8 @@
 //! Module that follows the chain and broadcast blocks data.
 use crate::error::Error;
-use crate::types::{EventSegmentSize, system_event_segment_key, system_events_key};
+use crate::types::{
+    EventSegmentSize, event_segment_count, system_event_segment_key, system_events_key,
+};
 use futures_util::stream::Fuse;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use log::{debug, error, info, warn};
@@ -272,10 +274,9 @@ impl BlockExt {
             .read_storage::<_, u32>("System", "EventCount", ())
             .await?;
         let metadata = self.metadata.at(self.parent_hash).await?;
-        let max_segment = event_count / segment_size;
         let mut total_events = vec![];
         let backend = self.client.backend();
-        for segment in 0..=max_segment {
+        for segment in 0..event_segment_count(event_count, segment_size) {
             let key = system_event_segment_key(segment);
             let data = backend.storage_fetch_value(key.clone(), self.hash).await?;
             if let Some(event_data) = data {
