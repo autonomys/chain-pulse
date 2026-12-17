@@ -48,7 +48,7 @@ The `shared/subspace.rs` module (`Subspace::listen_for_all_blocks`) manages bloc
 1. **Subscribe** to all blocks via `subscribe_all()`. On startup, load the last `CACHE_HEADER_DEPTH` (100) canonical block headers into the cache.
 2. For each received block:
    a. Add its header to the cache.
-   b. Check if it is the **canonical block** at that height by querying the node RPC (`is_canonical_block`). Fork blocks are logged and skipped.
+   b. Check if it is the **canonical block** at that height by querying the node RPC (`is_canonical_block`). Fork blocks are logged and skipped. So are blocks that are not higher than the last one broadcast, which happens when reconnecting to a node that is behind. A reorg to a chain that is not longer is broadcast once that chain has grown past it.
    c. Compute the **tree route** from the previous best block to the new best block using `sp_blockchain::tree_route`, which walks the cached headers to find enacted (new best path) and retracted (old best path) blocks relative to a common ancestor.
    d. If headers are missing from the cache during tree route computation, fetch them from RPC and retry (`tree_route`).
 3. **Broadcast** the enacted blocks as `BlocksExt` via a `tokio::broadcast` channel. If blocks were retracted, include `ReorgData` (enacted blocks, retracted blocks, common ancestor).

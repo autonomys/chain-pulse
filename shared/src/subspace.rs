@@ -563,6 +563,14 @@ impl Subspace {
                 continue;
             }
 
+            // Right after reconnecting, the node may be behind or on a fork that loses. Following it
+            // would broadcast that fork and then repeat our own blocks. A reorg to a chain that is
+            // not longer is broadcast in full once that chain grows past this height.
+            if block_number <= current_best_block.number {
+                debug!("Not above the last best block, skipping: {block_number}[{block_hash}]");
+                continue;
+            }
+
             // calculate tree route from previous best to current best
             debug!(
                 "Calculating tree_route from {}[{}] to {block_number}[{block_hash}]",
@@ -590,21 +598,6 @@ impl Subspace {
             };
             let mut enacted = tree_route.enacted().to_vec();
             let retracted = tree_route.retracted().to_vec();
-            if enacted.is_empty() && retracted.is_empty() {
-                // happens when best block == imported block
-                // we are on the best canonical path
-                continue;
-            }
-
-            if enacted.is_empty() {
-                // should not happen where enact nothing but retract blocks
-                warn!(
-                    "Unexpected state: no enacted blocks but {} retracted blocks",
-                    retracted.len()
-                );
-                continue;
-            }
-
             let block_exts = stream::iter(enacted.clone())
                 .map(|hash_and_number| self.get_block_ext(header_metadata, hash_and_number.hash))
                 .buffered(5)
@@ -613,7 +606,7 @@ impl Subspace {
 
             *current_best_block = enacted
                 .pop()
-                .expect("Latest enacted should exist as checked above; qed")
+                .expect("A higher block is always enacted itself; qed")
                 .clone();
 
             info!(
@@ -1125,6 +1118,53 @@ mod tests {
         let new = node.import(14);
 
         assert_eq!(block_hashes(&next_update(&mut stream).await), [new]);
+    }
+
+    #[tokio::test]
+    async fn test_reconnecting_to_a_node_on_a_stale_fork_broadcasts_nothing() {
+        let (behind, level) = (11, 13);
+        for stale_best in [behind, level] {
+            let node = FakeNode::with_best_block(10);
+            let mut stream = node.follow().await;
+            for number in 11..=13 {
+                node.import(number);
+                next_update(&mut stream).await;
+            }
+
+            let next = node.import_unannounced(14..=14)[0];
+            node.import_unannounced(11..=stale_best);
+            node.disconnect();
+            node.subscribed().await;
+            node.announce(14, next);
+
+            let update = next_update(&mut stream).await;
+            assert_eq!(block_hashes(&update), [next]);
+            assert!(update.maybe_reorg_data.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_reorg_to_a_shorter_chain_is_broadcast_once_it_is_longer() {
+        let node = FakeNode::with_best_block(10);
+        let mut stream = node.follow().await;
+        let mut retracted = vec![];
+        for number in 11..=13 {
+            retracted.push(node.import(number));
+            next_update(&mut stream).await;
+        }
+
+        let mut enacted = node.import_unannounced(11..=12);
+        node.disconnect();
+        node.subscribed().await;
+        enacted.extend([node.import(13), node.import(14)]);
+
+        let update = next_update(&mut stream).await;
+        assert_eq!(block_hashes(&update), enacted);
+        let reorg = update.maybe_reorg_data.expect("should report the reorg");
+        assert_eq!(
+            reorg.retracted.iter().map(|b| b.hash).collect::<Vec<_>>(),
+            retracted
+        );
     }
 
     #[tokio::test]
