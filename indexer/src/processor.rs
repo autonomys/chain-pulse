@@ -43,10 +43,11 @@ pub(crate) async fn run_processor<P: BlockProcessor>(
             Err(RecvError::Lagged(_)) => continue,
             Err(err) => return Err(err.into()),
         };
-        let last_processed_block_number = db
-            .get_last_processed_block(&checkpoint_key)
-            .await
-            .unwrap_or(0);
+        let last_processed_block_number = match db.get_last_processed_block(&checkpoint_key).await {
+            Ok(block_number) => block_number,
+            Err(Error::DB(sqlx::Error::RowNotFound)) => 0,
+            Err(err) => return Err(err),
+        };
 
         let (from, to) = if blocks_ext.blocks.len() == 1 {
             (
@@ -101,5 +102,100 @@ pub(crate) async fn run_processor<P: BlockProcessor>(
 
         info!("{name}: indexed block: {}", to);
         db.set_last_processed_block(&checkpoint_key, to).await?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::get_db;
+    use shared::subspace::{BlocksExt, Subspace};
+    use std::sync::Mutex;
+    use tokio::sync::broadcast::channel;
+
+    const RPC_URL: &str = "wss://rpc.mainnet.autonomys.xyz/ws";
+    const CHECKPOINT_KEY: &str = "recording_processor";
+
+    struct RecordingProcessor<'a> {
+        indexed: &'a Mutex<Vec<BlockNumber>>,
+    }
+
+    impl BlockProcessor for RecordingProcessor<'_> {
+        async fn process_block(
+            &self,
+            block_number: BlockNumber,
+            _db: &Db,
+            _block_provider: &SubspaceBlockProvider,
+        ) -> Result<(), Error> {
+            self.indexed.lock().unwrap().push(block_number);
+            Ok(())
+        }
+
+        fn checkpoint_key(&self) -> &str {
+            CHECKPOINT_KEY
+        }
+
+        fn name(&self) -> &str {
+            "Recording"
+        }
+    }
+
+    /// Runs the processor on a stream that closes after `best_block`. Returns the blocks it
+    /// indexed and the error it stopped with.
+    async fn run_to_best_block(db: &Db, best_block: BlockNumber) -> (Vec<BlockNumber>, Error) {
+        let block_provider = Subspace::new_from_url(RPC_URL)
+            .await
+            .unwrap()
+            .block_provider();
+        let mut block = block_provider.block_ext_at_number(1).await.unwrap();
+        block.number = best_block;
+
+        let (sink, stream) = channel(1);
+        sink.send(BlocksExt {
+            blocks: vec![block],
+            maybe_reorg_data: None,
+        })
+        .unwrap();
+        drop(sink);
+
+        let indexed = Mutex::default();
+        let stopped = run_processor(
+            RecordingProcessor { indexed: &indexed },
+            stream,
+            block_provider,
+            db.clone(),
+            1000,
+        )
+        .await
+        .unwrap_err();
+        (indexed.into_inner().unwrap(), stopped)
+    }
+
+    #[tokio::test]
+    async fn test_missing_checkpoint_indexes_from_first_block() {
+        let db = get_db().await;
+
+        let (indexed, stopped) = run_to_best_block(&db.db, 3).await;
+
+        assert_eq!(indexed, [1, 2, 3]);
+        assert!(matches!(stopped, Error::BroadRecvErr(RecvError::Closed)));
+    }
+
+    #[tokio::test]
+    async fn test_failed_checkpoint_read_stops_indexing() {
+        let db = get_db().await;
+        db.db
+            .set_last_processed_block(CHECKPOINT_KEY, 1000)
+            .await
+            .unwrap();
+        sqlx::query("ALTER TABLE indexer.metadata RENAME TO metadata_unavailable")
+            .execute(&*db.db.pool)
+            .await
+            .unwrap();
+
+        let (indexed, stopped) = run_to_best_block(&db.db, 1001).await;
+
+        assert!(indexed.is_empty(), "indexed {} blocks", indexed.len());
+        assert!(matches!(stopped, Error::DB(sqlx::Error::Database(_))));
     }
 }
